@@ -1,85 +1,237 @@
-name: Build OmniVid Studio APK
+name: Build OmniVid Studio APK (Ultra-Resilient)
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
+    inputs:
+      clean_build:
+        description: 'Run clean before assembleDebug'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
 
+concurrency:
+  group: omnivid-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2 -Dfile.encoding=UTF-8"
+  ANDROID_COMPILE_SDK: "34"
+
 jobs:
-  build:
+  build-android-apk:
+    name: Build Debug APK & Upload Artifact
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Extract and normalize project ZIP
+      - name: Inspect runner environment and SDK paths
+        shell: bash
         run: |
-          set -e
-          ZIP_FILE=$(ls -1 OmniVid*.zip 2>/dev/null | head -n 1 || true)
+          set -euo pipefail
+          echo "=== Runner Info ==="
+          uname -a
+          df -h
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
+          if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            export ANDROID_HOME="/usr/local/lib/android/sdk"
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+          fi
+          if [ -z "${ANDROID_SDK_ROOT:-}" ] && [ -n "${ANDROID_HOME:-}" ]; then
+            echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          fi
+          ls -la "${ANDROID_HOME:-/usr/local/lib/android/sdk}" || true
+
+      - name: Extract and normalize project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Root directory before extraction ==="
+          ls -la
+
+          ZIP_FILE=""
+          for candidate in \
+            OmniVid_Studio_v3_Realistic_GitHub-v2.zip \
+            OmniVid_Studio_v3_Realistic_GitHub.zip \
+            OmniVid_Studio_Android_GitHub.zip; do
+            if [ -f "$candidate" ]; then
+              ZIP_FILE="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE=$(ls -1 OmniVid*.zip 2>/dev/null | sort -r | head -n 1 || true)
+          fi
           if [ -z "$ZIP_FILE" ]; then
             ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
           fi
+
           if [ -n "$ZIP_FILE" ]; then
-            echo "Extracting $ZIP_FILE..."
+            echo "Validating and extracting archive: $ZIP_FILE"
+            unzip -t "$ZIP_FILE"
             unzip -o "$ZIP_FILE"
+          else
+            echo "No ZIP archive in root; assuming files are already unpacked."
           fi
+
           if [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
-            NESTED_DIR=$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 | xargs -r dirname)
-            if [ -n "$NESTED_DIR" ] && [ "$NESTED_DIR" != "." ]; then
+            NESTED_FILE=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)
+            if [ -n "$NESTED_FILE" ]; then
+              NESTED_DIR=$(dirname "$NESTED_FILE")
+              echo "Promoting nested project from: $NESTED_DIR"
               cp -rn "$NESTED_DIR"/* . 2>/dev/null || true
             fi
           fi
+
+          echo "=== Root directory after normalization ==="
           ls -la
           test -f settings.gradle.kts -o -f settings.gradle
+          test -f app/build.gradle.kts -o -f app/build.gradle
 
-      - name: Set up JDK 17
+      - name: Verify Android project integrity and security crypto schemes
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking gradle.properties..."
+          touch gradle.properties
+          grep -q "^android.useAndroidX=true" gradle.properties || echo "android.useAndroidX=true" >> gradle.properties
+          grep -q "^android.enableJetifier=true" gradle.properties || echo "android.enableJetifier=true" >> gradle.properties
+          grep -q "^org.gradle.jvmargs=" gradle.properties || echo "org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8" >> gradle.properties
+
+          if [ -f "gradle/libs.versions.toml" ]; then
+            echo "=== libs.versions.toml ==="
+            cat gradle/libs.versions.toml
+          fi
+
+          echo "Scanning for EncryptedSharedPreferences AES256_GCM key-scheme typos..."
+          grep -rn "PrefKeyEncryptionScheme\.AES256_GCM" app/src || true
+
+          echo "Listing Kotlin source files..."
+          find app/src/main/java -type f | sort
+
+      - name: Set up JDK 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
+          cache: 'gradle'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify pre-installed Android SDK packages and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$SDK_ROOT/cmdline-tools/16.0/bin:$SDK_ROOT/platform-tools:$PATH"
 
-      - name: Setup Gradle 8.5
+          if [ -d "$SDK_ROOT/licenses" ]; then
+            echo "Existing licenses count: $(ls -1 "$SDK_ROOT/licenses" | wc -l)"
+          fi
+
+          SDKMANAGER=$(command -v sdkmanager || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            if [ ! -d "$SDK_ROOT/platforms/android-34" ]; then
+              echo "Installing platforms;android-34 and build-tools;34.0.0..."
+              yes | "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0" || true
+            fi
+          fi
+
+          ls -la "$SDK_ROOT/platforms" || true
+          ls -la "$SDK_ROOT/build-tools" || true
+
+      - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
+          cache-read-only: false
 
-      - name: Ensure Gradle properties
+      - name: Optional clean build
+        if: ${{ inputs.clean_build == 'true' }}
+        shell: bash
         run: |
-          touch gradle.properties
-          grep -q "android.useAndroidX=true" gradle.properties || echo "android.useAndroidX=true" >> gradle.properties
-          grep -q "android.enableJetifier=true" gradle.properties || echo "android.enableJetifier=true" >> gradle.properties
-
-      - name: Build Debug APK
-        run: |
-          set -o pipefail
-          CMD="gradle"
+          set -euo pipefail
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            CMD="./gradlew"
-          fi
-          set +e
-          $CMD assembleDebug --stacktrace --no-daemon --console=plain 2>&1 | tee gradle_build.log
-          RC=${PIPESTATUS[0]}
-          set -e
-          if [ "$RC" -ne 0 ]; then
-            echo "=== ROOT CAUSE SUMMARY ==="
-            grep -E "FAILURE:|Execution failed for task|e: |Caused by:|AAPT:|error:" gradle_build.log | head -n 50 || true
-            exit "$RC"
+            ./gradlew clean --no-daemon --console=plain
+          else
+            gradle clean --no-daemon --console=plain
           fi
 
-      - name: Verify APK Output
+      - name: Assemble Debug APK with diagnostics
+        shell: bash
         run: |
-          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          set -o pipefail
+          BUILD_CMD="gradle"
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            BUILD_CMD="./gradlew"
+          fi
 
-      - name: Upload Debug APK
+          echo "Using build command: $BUILD_CMD"
+          java -version
+          $BUILD_CMD --version
+
+          set +e
+          $BUILD_CMD assembleDebug --stacktrace --no-daemon --console=plain 2>&1 | tee gradle_build.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "=========================================="
+            echo "BUILD FAILED (exit code: $EXIT_CODE)"
+            echo "=========================================="
+            echo "--- FAILURE / TASK ERRORS ---"
+            grep -E "FAILURE:|Execution failed for task|AAPT:|error:|Caused by:" gradle_build.log | head -n 60 || true
+            echo "--- KOTLIN COMPILE ERRORS (e:) ---"
+            grep -E "^\s*e: " gradle_build.log | head -n 60 || true
+            echo "--- TAIL OF LOG ---"
+            tail -n 80 gradle_build.log || true
+            exit "$EXIT_CODE"
+          fi
+
+      - name: Locate and verify generated debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find . -path "*/build/outputs/apk/debug/app-debug.apk" -type f | head -n 1 || true)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: app-debug.apk not found!"
+            find . -name "*.apk" || true
+            exit 1
+          fi
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          echo "Verified APK:"
+          ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH"
+
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: OmniVid-Studio-v3-Realistic-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.APK_PATH }}
+          retention-days: 14
           if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniVid-Build-Failure-Log
+          path: gradle_build.log
+          if-no-files-found: ignore
