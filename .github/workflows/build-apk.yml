@@ -110,6 +110,9 @@ jobs:
           set -o pipefail
           cd "${{ env.SRC_ROOT }}"
 
+          # Fix unresolved reference: preview in app/build.gradle.kts
+          sed -i 's/libs\.androidx\.ui\.tooling\.preview/"androidx.compose.ui:ui-tooling-preview"/g' app/build.gradle.kts
+
           CMD="gradle"
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
